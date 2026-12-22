@@ -105,10 +105,10 @@ function rateLabel(rates: { input: number; cacheRead: number; output: number }):
 /**
  * 组装 footer 状态行文本（人民币元）。
  * 格式：
- *   峰 ¥2.00/¥0.04/¥8.00 ｜¥0.35 + ¥0.35 + ¥0.46 = 峰¥0.63 + 谷¥0.53 = 总¥1.16｜¥9.92/亿|￥4.11/轮|
- * 顺序：三档费用 = 峰 + 谷 = 总 ｜ 均价（元/亿 token）｜ 每轮均价。
+ *   谷 ¥1.00/¥0.02/¥4.00 ｜峰¥0.63 + 谷¥0.53 = 总¥1.16｜¥9.92/亿|¥4.11/轮|
+ * 顺序：峰 + 谷 = 总 ｜ 均价（元/亿 token）｜ 每轮均价。
  * 均价 = 总费用 / 总 token * 1e8；无 token 时显示 ¥0.00。
- * 每轮均价 = 总费用 / 轮数；无轮时显示 ¥0.00。
+ * 每轮均价 = 总费用 / 轮数（轮 = user 消息条数）；无轮时显示 ¥0.00。
  * “峰” 用红色、“谷” 用绿色（由调用方传入着色函数）。
  * 末尾 4 个空格：与其它扩展的状态行在视觉上分隔开。
  */
@@ -118,12 +118,11 @@ function statusText(
 	rateText: string,
 	color: (name: "峰" | "谷") => string,
 ): string {
-	const tiers = `${cny(buckets.input)} + ${cny(buckets.cacheRead)} + ${cny(buckets.output)}`;
 	const byPeriod = `${color("峰")}${cny(buckets.peak)} + ${color("谷")}${cny(buckets.offPeak)}`;
 	const avgPerYi = buckets.tokens > 0 ? (buckets.total / buckets.tokens) * 1e8 : 0;
 	const avgPerTurn = buckets.turns > 0 ? buckets.total / buckets.turns : 0;
 	const head = rateText ? `${color(peakName(peak))} ${rateText}` : color(peakName(peak));
-	return `${head} ｜${tiers} = ${byPeriod} = 总${cny(buckets.total)}｜${cny(avgPerYi)}/亿|${cny(avgPerTurn)}/轮|    `;
+	return `${head} ｜${byPeriod} = 总${cny(buckets.total)}｜${cny(avgPerYi)}/亿|${cny(avgPerTurn)}/轮|    `;
 }
 
 /** 从消息时间取年份（北京时间）。 */
@@ -323,15 +322,28 @@ export default function piDeepseekCn(pi: ExtensionAPI): void {
 		refreshStatus(ctx.ui, await isPeakAt(new Date()), ctx.model?.id);
 	});
 
-	// 每条 assistant 消息结束时更新 footer 状态行。
+	// 每条消息结束时更新 footer 状态行。
 	// 注意：此时当前消息尚未落盘（message_end 早于 persistence），
 	// 故用历史初始化聚合值后，本次费用直接取自 event.message。
+	// “轮” = user 消息条数（不是 tool 调用次数，也不是 turn_start 次数）。
 	pi.on("message_end", async (event, ctx) => {
 		if (!ctx.hasUI) return;
 		if (ctx.model?.provider !== DEEPSEEK_PROVIDER) return;
 
 		await ensurePricing(ctx);
 		if (!pricing) return;
+
+		// user 消息计一轮（只计数，不涉及费用）。
+		if ((event.message as { role?: string }).role === "user") {
+			if (!sessionReady) {
+				buckets = await recomputeFromHistory(ctx.sessionManager);
+				sessionReady = true;
+			} else {
+				buckets.turns += 1;
+			}
+			refreshStatus(ctx.ui, await isPeakAt(new Date()), ctx.model?.id);
+			return;
+		}
 
 		const assistant = asUsageBearing(event.message);
 		if (!assistant) return;
@@ -347,23 +359,5 @@ export default function piDeepseekCn(pi: ExtensionAPI): void {
 
 		// 时段与单价均用该条消息自身的模型与时间。
 		refreshStatus(ctx.ui, cost?.peak ?? false, assistant.model);
-	});
-
-	// 每轮开始计数（“每轮均价”的分母）。历史部分已由 recomputeFromHistory 计入 user 消息，
-	// 这里只累加新的轮次；若历史尚未就绪，先重算避免漏计。
-	pi.on("turn_start", async (_event, ctx) => {
-		if (!ctx.hasUI) return;
-		if (ctx.model?.provider !== DEEPSEEK_PROVIDER) return;
-
-		if (!sessionReady) {
-			await ensurePricing(ctx);
-			if (!pricing) return;
-			buckets = await recomputeFromHistory(ctx.sessionManager);
-			sessionReady = true;
-			return; // 当前轮已由历史重算计入，不再 +1。
-		}
-		buckets.turns += 1;
-		// 分母变化，刷新状态行（时段/单价用当前值）。
-		refreshStatus(ctx.ui, await isPeakAt(new Date()), ctx.model?.id);
 	});
 }
